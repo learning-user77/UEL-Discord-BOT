@@ -136,6 +136,11 @@ async def init_db() -> None:
             "ALTER TABLE teams ADD COLUMN IF NOT EXISTS transaction_image_data BYTEA"
         )
 
+        # Purge expired pending transfer rows on startup
+        await conn.execute(
+            "DELETE FROM pending_transfers WHERE created_at < NOW() - INTERVAL '24 hours'"
+        )
+
 
 async def close_db() -> None:
     """Gracefully close the connection pool on bot shutdown."""
@@ -416,6 +421,12 @@ async def get_top_transfers(guild_id: int, limit: int = 15):
 
 # --- PENDING TRANSFERS ---
 
+async def cleanup_expired_transfers() -> None:
+    await _require_pool().execute(
+        "DELETE FROM pending_transfers WHERE created_at < NOW() - INTERVAL '24 hours'"
+    )
+
+
 async def create_pending_transfer(
     guild_id: int,
     player_id: int,
@@ -424,6 +435,7 @@ async def create_pending_transfer(
     to_manager_id: int,
     logo: str,
 ) -> int:
+    await cleanup_expired_transfers()
     row = await _require_pool().fetchrow(
         """
         INSERT INTO pending_transfers (
@@ -448,6 +460,19 @@ async def get_pending_transfer(transfer_id: int):
         SELECT id, guild_id, player_id, from_team_id, to_team_id, to_manager_id, logo, created_at
         FROM pending_transfers
         WHERE id = $1
+        """,
+        transfer_id,
+    )
+    return tuple(row) if row else None
+
+
+async def claim_pending_transfer(transfer_id: int):
+    """Atomically delete and return a pending transfer row to prevent double-click races."""
+    row = await _require_pool().fetchrow(
+        """
+        DELETE FROM pending_transfers
+        WHERE id = $1
+        RETURNING id, guild_id, player_id, from_team_id, to_team_id, to_manager_id, logo, created_at
         """,
         transfer_id,
     )
