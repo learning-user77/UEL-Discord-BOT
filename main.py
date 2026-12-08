@@ -15,8 +15,6 @@ import urllib.request  # To download font automatically
 # --- CONFIGURATION ---
 TOKEN = os.environ.get('TOKEN')
 DEFAULT_BG_FILE = "proxima_default.jpg"
-MAX_UPLOAD_BYTES = 8 * 1024 * 1024  # 8 MB upload cap for /decorate_transactions
-MAX_FA_DESCRIPTION_LEN = 250        # Keeps 20-agent /free_agents embed under Discord's 6,000-char cap
 
 # --- AUTO-DOWNLOAD FONT (No upload needed!) ---
 def check_and_download_font():
@@ -84,22 +82,6 @@ async def get_managers_of_team(guild, team_role):
             assistants.append(member)
     return (head_managers, assistants)
 
-async def strip_team_staff_roles(guild, member, g_config):
-    """Remove manager and assistant manager roles if a departing/transferred member holds them."""
-    if not g_config:
-        return
-    roles_to_remove = []
-    for role_id in (g_config[1], g_config[2]):
-        if role_id:
-            role = guild.get_role(role_id)
-            if role and role in member.roles:
-                roles_to_remove.append(role)
-    if roles_to_remove:
-        try:
-            await member.remove_roles(*roles_to_remove)
-        except Exception:
-            pass
-
 async def cleanup_free_agent(guild, member):
     await db.delete_free_agent(guild.id, member.id)
     config = await get_global_config(guild.id)
@@ -131,21 +113,15 @@ def _apply_bg_overlay(bg_img: Image.Image, width: int, height: int) -> Image.Ima
     img.paste(overlay, (0, 0), mask=overlay)
     return img
 
-def _process_uploaded_bg(raw_bytes: bytes) -> bytes:
-    bg_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB").resize((800, 400))
-    buf = io.BytesIO()
-    bg_img.save(buf, format="JPEG", quality=88)
-    return buf.getvalue()
-
 # --- MASTER CARD GENERATOR (with timeouts!) ---
-async def generate_transaction_card_bytes(
+async def generate_transaction_card(
     player,
     team_name,
     team_color,
     title_text="OFFICIAL SIGNING",
     custom_bg_url=None,
     custom_bg_data=None,
-) -> bytes:
+):
     W, H = 800, 400
     img = None
 
@@ -223,20 +199,8 @@ async def generate_transaction_card_bytes(
     # Save to Buffer
     buffer = io.BytesIO()
     img.save(buffer, format="PNG")
-    return buffer.getvalue()
-
-async def generate_transaction_card(
-    player,
-    team_name,
-    team_color,
-    title_text="OFFICIAL SIGNING",
-    custom_bg_url=None,
-    custom_bg_data=None,
-) -> discord.File:
-    card_bytes = await generate_transaction_card_bytes(
-        player, team_name, team_color, title_text, custom_bg_url, custom_bg_data
-    )
-    return discord.File(io.BytesIO(card_bytes), filename="transaction.png")
+    buffer.seek(0)
+    return discord.File(buffer, filename="transaction.png")
 
 # --- EMBED GENERATOR ---
 def create_transaction_embed(guild, title, description, color, team_role, logo, coach, roster_count, limit):
@@ -261,9 +225,9 @@ async def send_to_channel(guild, embed, file=None):
             return True
     return False
 
-async def send_dm(user, content=None, embed=None, view=None, file=None):
+async def send_dm(user, content=None, embed=None, view=None):
     try:
-        await user.send(content=content, embed=embed, view=view, file=file)
+        await user.send(content=content, embed=embed, view=view)
         return True
     except:
         return False
@@ -321,34 +285,11 @@ async def handle_transfer_button(interaction: discord.Interaction, custom_id: st
         await db.delete_pending_transfer(transfer_id)
         return await interaction.response.send_message("❌ Server is no longer available.", ephemeral=True)
 
-    from_team = guild.get_role(from_team_id)
-    to_team = guild.get_role(to_team_id)
-    g_config = await get_global_config(guild.id)
-
-    # Verify the clicking user is still an active TM/AM of from_team (or server admin)
-    clicking_member = guild.get_member(interaction.user.id)
-    if not clicking_member:
-        return await interaction.response.send_message("❌ You are no longer in this server.", ephemeral=True)
-    clicking_roles = [r.id for r in clicking_member.roles]
-    is_selling_manager = (
-        from_team is not None
-        and from_team in clicking_member.roles
-        and g_config is not None
-        and (g_config[1] in clicking_roles or g_config[2] in clicking_roles)
-    )
-    if not is_selling_manager and not clicking_member.guild_permissions.administrator:
-        return await interaction.response.send_message(
-            "❌ You are no longer an authorized manager for this team.",
-            ephemeral=True,
-        )
-
     to_manager = guild.get_member(to_manager_id) or client.get_user(to_manager_id)
 
     if action == "transfer_decline":
         await interaction.response.defer()
-        claimed = await db.claim_pending_transfer(transfer_id)
-        if not claimed:
-            return await interaction.followup.send("⚠️ This transfer offer was already processed.", ephemeral=True)
+        await db.delete_pending_transfer(transfer_id)
         player_member = guild.get_member(player_id)
         player_name = player_member.name if player_member else f"Player ({player_id})"
         if to_manager:
@@ -369,47 +310,31 @@ async def handle_transfer_button(interaction: discord.Interaction, custom_id: st
             await db.delete_pending_transfer(transfer_id)
             return await interaction.followup.send("❌ Player missing from server.", ephemeral=True)
 
+        from_team = guild.get_role(from_team_id)
+        to_team = guild.get_role(to_team_id)
         if not from_team or not to_team:
             await db.delete_pending_transfer(transfer_id)
             return await interaction.followup.send("❌ One of the team roles no longer exists.", ephemeral=True)
-
-        # Verify player is still on from_team before executing transfer
-        if from_team not in member.roles:
-            await db.delete_pending_transfer(transfer_id)
-            disabled_view = build_transfer_view(transfer_id, disabled=True)
-            await interaction.message.edit(content="⚠️ **Transfer Cancelled (Player no longer on team).**", view=disabled_view)
-            return await interaction.followup.send(
-                f"❌ **{member.name}** is no longer on **{from_team.name}**.",
-                ephemeral=True,
-            )
 
         data = await get_team_data(to_team.id)
         limit = data[2] if data else 0
         custom_bg = data[3] if data and len(data) > 3 else None
         custom_bg_data = data[4] if data and len(data) > 4 else None
 
-        # Enforce roster limit before claiming/completing transfer
+        # Enforce roster limit before completing transfer
         if limit > 0 and len(to_team.members) >= limit:
             return await interaction.followup.send(
                 f"❌ **{to_team.name}** roster is full ({len(to_team.members)}/{limit})! Transfer cannot be completed.",
                 ephemeral=True,
             )
 
-        # Atomically claim the transfer row right before mutating roles/stats
-        claimed = await db.claim_pending_transfer(transfer_id)
-        if not claimed:
-            return await interaction.followup.send(
-                "⚠️ This transfer offer has already been processed.",
-                ephemeral=True,
-            )
-
         new_count = len(to_team.members) + (0 if member in to_team.members else 1)
 
         await member.remove_roles(from_team)
-        await strip_team_staff_roles(guild, member, g_config)
         await member.add_roles(to_team)
         await cleanup_free_agent(guild, member)
         await update_stat(guild.id, member.id, "transfer")
+        await db.delete_pending_transfer(transfer_id)
 
         desc = (
             f"🚨 **TRANSFER NEWS** 🚨\n\n"
@@ -430,7 +355,7 @@ async def handle_transfer_button(interaction: discord.Interaction, custom_id: st
             limit,
         )
 
-        card_bytes = await generate_transaction_card_bytes(
+        file = await generate_transaction_card(
             member,
             to_team.name,
             to_team.color,
@@ -440,13 +365,7 @@ async def handle_transfer_button(interaction: discord.Interaction, custom_id: st
         )
         embed.set_image(url="attachment://transaction.png")
 
-        await send_to_channel(guild, embed, discord.File(io.BytesIO(card_bytes), filename="transaction.png"))
-        await send_dm(
-            member,
-            content=f"✅ You have been transferred to **{to_team.name}**!",
-            embed=embed,
-            file=discord.File(io.BytesIO(card_bytes), filename="transaction.png"),
-        )
+        await send_to_channel(guild, embed, file)
         if to_manager:
             await send_dm(to_manager, f"✅ Transfer for **{member.name}** ACCEPTED!")
 
@@ -522,9 +441,9 @@ client = LeagueBot()
 # --- COMMANDS ---
 @client.tree.command(name="leave_other_servers", description="[OWNER ONLY] Makes the bot leave all other servers.")
 async def leave_other_servers(interaction: discord.Interaction):
-    OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
+    OWNER_ID = int(os.environ.get("OWNER_ID", "925817680848617486"))
 
-    if OWNER_ID == 0 or interaction.user.id != OWNER_ID:
+    if interaction.user.id != OWNER_ID:
         await interaction.response.send_message("❌ **Access Denied:** You are not the bot owner.", ephemeral=True)
         return
 
@@ -657,13 +576,11 @@ async def team_delete(interaction: discord.Interaction, team_role: discord.Role)
 async def window(interaction: discord.Interaction, status: int):
     if not is_staff(interaction):
         return await interaction.response.send_message("❌ Admin Only", ephemeral=True)
-    conf = await get_global_config(interaction.guild.id)
-    if not conf:
-        return await interaction.response.send_message("❌ Config not set. Run `/setup_global` first.", ephemeral=True)
     await db.set_window_open(interaction.guild.id, status)
     msg = "✅ **Transfer Window OPEN!**" if status == 1 else "❌ **Transfer Window CLOSED!**"
     await interaction.response.send_message(msg)
-    if conf[3]:
+    conf = await get_global_config(interaction.guild.id)
+    if conf and conf[3]:
         chan = interaction.guild.get_channel(conf[3])
         if chan:
             await chan.send(msg)
@@ -689,12 +606,13 @@ async def decorate_transactions(interaction: discord.Interaction, image_file: di
     if image_file:
         if not image_file.content_type or not image_file.content_type.startswith("image/"):
             return await interaction.response.send_message("❌ File must be an image.", ephemeral=True)
-        if image_file.size > MAX_UPLOAD_BYTES:
-            return await interaction.response.send_message("❌ Image must be 8 MB or smaller.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
         try:
             raw_bytes = await image_file.read()
-            stored_bytes = await asyncio.to_thread(_process_uploaded_bg, raw_bytes)
+            bg_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB").resize((800, 400))
+            buf = io.BytesIO()
+            bg_img.save(buf, format="JPEG", quality=88)
+            stored_bytes = buf.getvalue()
         except Exception as e:
             return await interaction.followup.send(f"❌ Could not process image: {e}", ephemeral=True)
 
@@ -749,18 +667,15 @@ async def sign(interaction: discord.Interaction, player: discord.Member):
     desc = f"The {team_role.mention} have **signed** {player.mention}"
     embed = create_transaction_embed(interaction.guild, f"{team_role.name} Transaction", desc, discord.Color.blue(), team_role, logo, interaction.user, new_count, limit)
 
-    card_bytes = None
     try:
-        card_bytes = await generate_transaction_card_bytes(player, team_role.name, team_role.color, "OFFICIAL SIGNING", custom_bg, custom_bg_data)
+        file = await generate_transaction_card(player, team_role.name, team_role.color, "OFFICIAL SIGNING", custom_bg, custom_bg_data)
         embed.set_image(url="attachment://transaction.png")
-        await send_to_channel(interaction.guild, embed, discord.File(io.BytesIO(card_bytes), filename="transaction.png"))
+        await send_to_channel(interaction.guild, embed, file)
     except Exception as e:
-        embed.set_image(url=None)
         await interaction.followup.send(f"⚠️ Signed, but image error: {e}")
         await send_to_channel(interaction.guild, embed)
 
-    dm_file = discord.File(io.BytesIO(card_bytes), filename="transaction.png") if card_bytes else None
-    await send_dm(player, content=f"✅ You have been signed to **{team_role.name}**!", embed=embed, file=dm_file)
+    await send_dm(player, content=f"✅ You have been signed to **{team_role.name}**!", embed=embed)
     await interaction.followup.send("✅ Player Signed!")
 
 @client.tree.command(name="release", description="Release a player")
@@ -777,14 +692,6 @@ async def release(interaction: discord.Interaction, player: discord.Member):
     if (g_config[1] not in user_roles) and (g_config[2] not in user_roles):
         return await interaction.followup.send("❌ Not Authorized. Managers or Assistant Managers only.", ephemeral=True)
 
-    if player.id == interaction.user.id:
-        return await interaction.followup.send("❌ You cannot release yourself. Use `/demand` instead.", ephemeral=True)
-
-    caller_is_tm = g_config[1] in user_roles
-    target_is_tm = g_config[1] in [r.id for r in player.roles]
-    if target_is_tm and not caller_is_tm and not is_staff(interaction):
-        return await interaction.followup.send("❌ Assistant Managers cannot release a Head Manager.", ephemeral=True)
-
     team_info = await find_user_team(interaction.user)
     if not team_info:
         return await interaction.followup.send("❌ No team.", ephemeral=True)
@@ -796,22 +703,18 @@ async def release(interaction: discord.Interaction, player: discord.Member):
     new_count = max(0, len(team_role.members) - (1 if player in team_role.members else 0))
 
     await player.remove_roles(team_role)
-    await strip_team_staff_roles(interaction.guild, player, g_config)
 
     desc = f"The **{team_role.name}** have **released** {player.mention}"
     embed = create_transaction_embed(interaction.guild, f"{team_role.name} Transaction", desc, discord.Color.red(), team_role, logo, interaction.user, new_count, limit)
 
-    card_bytes = None
     try:
-        card_bytes = await generate_transaction_card_bytes(player, team_role.name, team_role.color, "OFFICIAL RELEASE", custom_bg, custom_bg_data)
+        file = await generate_transaction_card(player, team_role.name, team_role.color, "OFFICIAL RELEASE", custom_bg, custom_bg_data)
         embed.set_image(url="attachment://transaction.png")
-        await send_to_channel(interaction.guild, embed, discord.File(io.BytesIO(card_bytes), filename="transaction.png"))
-    except Exception:
-        embed.set_image(url=None)
+        await send_to_channel(interaction.guild, embed, file)
+    except:
         await send_to_channel(interaction.guild, embed)
 
-    dm_file = discord.File(io.BytesIO(card_bytes), filename="transaction.png") if card_bytes else None
-    await send_dm(player, content=f"⚠️ Released from **{team_role.name}**.", embed=embed, file=dm_file)
+    await send_dm(player, content=f"⚠️ Released from **{team_role.name}**.", embed=embed)
     await interaction.followup.send("✅ Released!", ephemeral=True)
 
 @client.tree.command(name="demand", description="Leave your current team (Uses Demand Limit)")
@@ -835,7 +738,6 @@ async def demand(interaction: discord.Interaction):
     new_count = max(0, len(team_role.members) - (1 if interaction.user in team_role.members else 0))
 
     await interaction.user.remove_roles(team_role)
-    await strip_team_staff_roles(interaction.guild, interaction.user, g_conf)
     await update_stat(interaction.guild.id, interaction.user.id, "demand")
     demands_left = demand_limit - (demands_used + 1)
 
@@ -850,8 +752,7 @@ async def demand(interaction: discord.Interaction):
 
     heads, assts = await get_managers_of_team(interaction.guild, team_role)
     for mgr in heads + assts:
-        if mgr.id != interaction.user.id:
-            await send_dm(mgr, content=f"📢 {interaction.user.name} has left your team.")
+        await send_dm(mgr, content=f"📢 {interaction.user.name} has left your team.")
     await interaction.response.send_message(f"👋 Left **{team_role.name}**.\nDemands remaining: {demands_left}", ephemeral=True)
 
 @client.tree.command(name="promote", description="Promote a player to Assistant Manager")
@@ -905,12 +806,6 @@ async def transfer_list(interaction: discord.Interaction):
 async def looking_for_team(interaction: discord.Interaction, region: str, position: str, description: str):
     if await find_user_team(interaction.user):
         return await interaction.response.send_message("🚫 You are already on a team! Use `/demand` to leave your team first.", ephemeral=True)
-
-    if len(description) > MAX_FA_DESCRIPTION_LEN:
-        return await interaction.response.send_message(
-            f"❌ Description is too long ({len(description)} chars). Keep it under {MAX_FA_DESCRIPTION_LEN} characters.",
-            ephemeral=True,
-        )
 
     await db.upsert_free_agent(
         interaction.guild.id,
@@ -1101,7 +996,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
             pass
 
 # --- STARTUP ---
-print("System: Loading Proxima V18.2 (Hardening Patch)...")
+print("System: Loading Proxima V18.1 (Bugfix Patch)...")
 if TOKEN:
     try:
         keep_alive()
