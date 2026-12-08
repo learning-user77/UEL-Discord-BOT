@@ -63,7 +63,8 @@ async def init_db() -> None:
                 guild_id BIGINT NOT NULL DEFAULT 0,
                 logo TEXT,
                 roster_limit INTEGER DEFAULT 20,
-                transaction_image TEXT
+                transaction_image TEXT,
+                transaction_image_data BYTEA
             )
             """
         )
@@ -99,6 +100,22 @@ async def init_db() -> None:
             """
         )
 
+        # 5. Pending Transfers (persists transfer DM buttons across restarts)
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_transfers (
+                id SERIAL PRIMARY KEY,
+                guild_id BIGINT NOT NULL,
+                player_id BIGINT NOT NULL,
+                from_team_id BIGINT NOT NULL,
+                to_team_id BIGINT NOT NULL,
+                to_manager_id BIGINT NOT NULL,
+                logo TEXT,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            )
+            """
+        )
+
         # Safe forward migrations for any older schemas
         await conn.execute(
             "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS free_agent_role_id BIGINT"
@@ -114,6 +131,9 @@ async def init_db() -> None:
         )
         await conn.execute(
             "ALTER TABLE teams ADD COLUMN IF NOT EXISTS transaction_image TEXT"
+        )
+        await conn.execute(
+            "ALTER TABLE teams ADD COLUMN IF NOT EXISTS transaction_image_data BYTEA"
         )
 
 
@@ -200,7 +220,7 @@ async def set_window_open(guild_id: int, status: int) -> None:
 async def get_team_data(role_id: int):
     row = await _require_pool().fetchrow(
         """
-        SELECT team_role_id, logo, roster_limit, transaction_image
+        SELECT team_role_id, logo, roster_limit, transaction_image, transaction_image_data
         FROM teams
         WHERE team_role_id = $1
         """,
@@ -212,9 +232,9 @@ async def get_team_data(role_id: int):
 async def get_all_teams(guild_id: int):
     rows = await _require_pool().fetch(
         """
-        SELECT team_role_id, logo, roster_limit, transaction_image
+        SELECT team_role_id, logo, roster_limit, transaction_image, transaction_image_data
         FROM teams
-        WHERE guild_id = $1 OR guild_id = 0
+        WHERE guild_id = $1
         """,
         guild_id,
     )
@@ -227,22 +247,28 @@ async def upsert_team(
     logo: str,
     roster_limit: int,
     transaction_image: str | None,
+    transaction_image_data: bytes | None = None,
 ) -> None:
     await _require_pool().execute(
         """
-        INSERT INTO teams (team_role_id, guild_id, logo, roster_limit, transaction_image)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO teams (
+            team_role_id, guild_id, logo, roster_limit,
+            transaction_image, transaction_image_data
+        )
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (team_role_id) DO UPDATE SET
             guild_id = EXCLUDED.guild_id,
             logo = EXCLUDED.logo,
             roster_limit = EXCLUDED.roster_limit,
-            transaction_image = EXCLUDED.transaction_image
+            transaction_image = EXCLUDED.transaction_image,
+            transaction_image_data = EXCLUDED.transaction_image_data
         """,
         team_role_id,
         guild_id,
         logo,
         roster_limit,
         transaction_image,
+        transaction_image_data,
     )
 
 
@@ -253,10 +279,19 @@ async def delete_team(team_role_id: int) -> None:
     )
 
 
-async def set_team_transaction_image(team_role_id: int, image_url: str | None) -> None:
+async def set_team_transaction_image(
+    team_role_id: int,
+    image_url: str | None,
+    image_data: bytes | None = None,
+) -> None:
     await _require_pool().execute(
-        "UPDATE teams SET transaction_image = $1 WHERE team_role_id = $2",
+        """
+        UPDATE teams
+        SET transaction_image = $1, transaction_image_data = $2
+        WHERE team_role_id = $3
+        """,
         image_url,
+        image_data,
         team_role_id,
     )
 
@@ -377,4 +412,50 @@ async def get_top_transfers(guild_id: int, limit: int = 15):
         limit,
     )
     return [tuple(r) for r in rows]
-  
+
+
+# --- PENDING TRANSFERS ---
+
+async def create_pending_transfer(
+    guild_id: int,
+    player_id: int,
+    from_team_id: int,
+    to_team_id: int,
+    to_manager_id: int,
+    logo: str,
+) -> int:
+    row = await _require_pool().fetchrow(
+        """
+        INSERT INTO pending_transfers (
+            guild_id, player_id, from_team_id, to_team_id, to_manager_id, logo
+        )
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id
+        """,
+        guild_id,
+        player_id,
+        from_team_id,
+        to_team_id,
+        to_manager_id,
+        logo,
+    )
+    return row["id"]
+
+
+async def get_pending_transfer(transfer_id: int):
+    row = await _require_pool().fetchrow(
+        """
+        SELECT id, guild_id, player_id, from_team_id, to_team_id, to_manager_id, logo, created_at
+        FROM pending_transfers
+        WHERE id = $1
+        """,
+        transfer_id,
+    )
+    return tuple(row) if row else None
+
+
+async def delete_pending_transfer(transfer_id: int) -> None:
+    await _require_pool().execute(
+        "DELETE FROM pending_transfers WHERE id = $1",
+        transfer_id,
+    )
