@@ -11,14 +11,13 @@ def _get_database_url() -> str:
             "DATABASE_URL environment variable is not set. "
             "Add your Neon PostgreSQL connection string in Render Environment settings."
         )
-    # Normalize postgres:// to postgresql:// for asyncpg compatibility
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql://", 1)
     return url
 
 
 async def init_db() -> None:
-    """Initialize the asyncpg connection pool and create tables if they do not exist."""
+    """Initialize the asyncpg connection pool and create/migrate all tables."""
     global pool
     if pool is not None:
         return
@@ -28,8 +27,7 @@ async def init_db() -> None:
     if "sslmode=" not in dsn and "localhost" not in dsn and "127.0.0.1" not in dsn:
         ssl_arg = "require"
 
-    # max_inactive_connection_lifetime=240 recycles idle connections before
-    # Neon's 5-minute scale-to-zero cutoff to avoid stale-connection errors.
+    # Recycle idle connections before Neon's 5-minute scale-to-zero cutoff
     pool = await asyncpg.create_pool(
         dsn=dsn,
         ssl=ssl_arg,
@@ -40,7 +38,7 @@ async def init_db() -> None:
     )
 
     async with pool.acquire() as conn:
-        # 1. Global Settings
+        # 1. Global Settings (now owns roster_limit, team_loan_limit, player_loan_limit)
         await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS global_config (
@@ -50,20 +48,23 @@ async def init_db() -> None:
                 contract_channel_id BIGINT,
                 free_agent_role_id BIGINT,
                 window_open INTEGER DEFAULT 1,
-                demand_limit INTEGER DEFAULT 3
+                demand_limit INTEGER DEFAULT 3,
+                roster_limit INTEGER DEFAULT 20,
+                team_loan_limit INTEGER DEFAULT 3,
+                player_loan_limit INTEGER DEFAULT 3
             )
             """
         )
 
-        # 2. Teams Table (scoped by guild_id for multi-server support)
+        # 2. Teams Table (scoped by guild_id; roster_limit moved to global_config)
         await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS teams (
                 team_role_id BIGINT PRIMARY KEY,
                 guild_id BIGINT NOT NULL DEFAULT 0,
                 logo TEXT,
-                roster_limit INTEGER DEFAULT 20,
-                transaction_image TEXT
+                transaction_image TEXT,
+                transaction_image_data BYTEA
             )
             """
         )
@@ -86,7 +87,7 @@ async def init_db() -> None:
             """
         )
 
-        # 4. Player Stats (composite key for multi-server isolation)
+        # 4. Player Stats (tracks cumulative demands & cumulative player loans)
         await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS player_stats (
@@ -94,26 +95,95 @@ async def init_db() -> None:
                 user_id BIGINT NOT NULL,
                 transfers INTEGER DEFAULT 0,
                 demands INTEGER DEFAULT 0,
+                loans_used INTEGER DEFAULT 0,
                 PRIMARY KEY (guild_id, user_id)
             )
             """
         )
 
-        # Safe forward migrations for any older schemas
+        # 5. Team Loan Stats (cumulative loan count per team)
         await conn.execute(
-            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS free_agent_role_id BIGINT"
+            """
+            CREATE TABLE IF NOT EXISTS team_loan_stats (
+                guild_id BIGINT NOT NULL,
+                team_role_id BIGINT NOT NULL,
+                loans_used INTEGER DEFAULT 0,
+                PRIMARY KEY (guild_id, team_role_id)
+            )
+            """
+        )
+
+        # 6. Pending Transfers (direct TM/AM -> Player DM offers, 24h expiry)
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_transfers (
+                id SERIAL PRIMARY KEY,
+                guild_id BIGINT NOT NULL,
+                player_id BIGINT NOT NULL,
+                from_team_id BIGINT NOT NULL,
+                to_team_id BIGINT NOT NULL,
+                to_manager_id BIGINT NOT NULL,
+                logo TEXT,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            )
+            """
+        )
+
+        # 7. Pending Loans (contract-channel approval offers, 24h expiry)
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_loans (
+                id SERIAL PRIMARY KEY,
+                guild_id BIGINT NOT NULL,
+                player_id BIGINT NOT NULL,
+                to_team_id BIGINT NOT NULL,
+                to_manager_id BIGINT NOT NULL,
+                logo TEXT,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            )
+            """
+        )
+
+        # 8. Active Loans (6-hour temporary roles; supports simultaneous loans to different teams)
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS active_loans (
+                id SERIAL PRIMARY KEY,
+                guild_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                team_role_id BIGINT NOT NULL,
+                expires_at TIMESTAMPTZ NOT NULL,
+                UNIQUE (guild_id, user_id, team_role_id)
+            )
+            """
         )
         await conn.execute(
-            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS window_open INTEGER DEFAULT 1"
+            "CREATE INDEX IF NOT EXISTS idx_active_loans_expires ON active_loans (expires_at)"
+        )
+
+        # Safe forward migrations for existing V18.x databases
+        migrations = [
+            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS free_agent_role_id BIGINT",
+            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS window_open INTEGER DEFAULT 1",
+            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS demand_limit INTEGER DEFAULT 3",
+            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS roster_limit INTEGER DEFAULT 20",
+            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS team_loan_limit INTEGER DEFAULT 3",
+            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS player_loan_limit INTEGER DEFAULT 3",
+            "ALTER TABLE teams ADD COLUMN IF NOT EXISTS guild_id BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE teams ADD COLUMN IF NOT EXISTS transaction_image TEXT",
+            "ALTER TABLE teams ADD COLUMN IF NOT EXISTS transaction_image_data BYTEA",
+            "ALTER TABLE player_stats ADD COLUMN IF NOT EXISTS loans_used INTEGER DEFAULT 0",
+            "ALTER TABLE teams DROP COLUMN IF EXISTS roster_limit",
+        ]
+        for stmt in migrations:
+            await conn.execute(stmt)
+
+        # Purge expired pending offers on startup
+        await conn.execute(
+            "DELETE FROM pending_transfers WHERE created_at < NOW() - INTERVAL '24 hours'"
         )
         await conn.execute(
-            "ALTER TABLE global_config ADD COLUMN IF NOT EXISTS demand_limit INTEGER DEFAULT 3"
-        )
-        await conn.execute(
-            "ALTER TABLE teams ADD COLUMN IF NOT EXISTS guild_id BIGINT NOT NULL DEFAULT 0"
-        )
-        await conn.execute(
-            "ALTER TABLE teams ADD COLUMN IF NOT EXISTS transaction_image TEXT"
+            "DELETE FROM pending_loans WHERE created_at < NOW() - INTERVAL '24 hours'"
         )
 
 
@@ -134,10 +204,19 @@ def _require_pool() -> asyncpg.Pool:
 # --- GLOBAL CONFIG ---
 
 async def get_global_config(guild_id: int):
+    """
+    Returns tuple:
+    (guild_id, manager_role_id, asst_role_id, contract_channel_id,
+     free_agent_role_id, window_open, demand_limit, roster_limit,
+     team_loan_limit, player_loan_limit)
+    """
     row = await _require_pool().fetchrow(
         """
         SELECT guild_id, manager_role_id, asst_role_id, contract_channel_id,
-               free_agent_role_id, window_open, demand_limit
+               free_agent_role_id, window_open, demand_limit,
+               COALESCE(roster_limit, 20),
+               COALESCE(team_loan_limit, 3),
+               COALESCE(player_loan_limit, 3)
         FROM global_config
         WHERE guild_id = $1
         """,
@@ -154,21 +233,28 @@ async def upsert_global_config(
     free_agent_role_id: int,
     window_open: int,
     demand_limit: int,
+    roster_limit: int,
+    team_loan_limit: int,
+    player_loan_limit: int,
 ) -> None:
     await _require_pool().execute(
         """
         INSERT INTO global_config (
             guild_id, manager_role_id, asst_role_id, contract_channel_id,
-            free_agent_role_id, window_open, demand_limit
+            free_agent_role_id, window_open, demand_limit,
+            roster_limit, team_loan_limit, player_loan_limit
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         ON CONFLICT (guild_id) DO UPDATE SET
             manager_role_id = EXCLUDED.manager_role_id,
             asst_role_id = EXCLUDED.asst_role_id,
             contract_channel_id = EXCLUDED.contract_channel_id,
             free_agent_role_id = EXCLUDED.free_agent_role_id,
             window_open = EXCLUDED.window_open,
-            demand_limit = EXCLUDED.demand_limit
+            demand_limit = EXCLUDED.demand_limit,
+            roster_limit = EXCLUDED.roster_limit,
+            team_loan_limit = EXCLUDED.team_loan_limit,
+            player_loan_limit = EXCLUDED.player_loan_limit
         """,
         guild_id,
         manager_role_id,
@@ -177,14 +263,24 @@ async def upsert_global_config(
         free_agent_role_id,
         window_open,
         demand_limit,
+        roster_limit,
+        team_loan_limit,
+        player_loan_limit,
     )
 
 
-async def delete_global_config(guild_id: int) -> None:
-    await _require_pool().execute(
-        "DELETE FROM global_config WHERE guild_id = $1",
-        guild_id,
-    )
+async def reset_server_data(guild_id: int) -> None:
+    """Wipes all configuration, teams, free agents, counters, and loans for a server."""
+    async with _require_pool().acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("DELETE FROM active_loans WHERE guild_id = $1", guild_id)
+            await conn.execute("DELETE FROM pending_loans WHERE guild_id = $1", guild_id)
+            await conn.execute("DELETE FROM pending_transfers WHERE guild_id = $1", guild_id)
+            await conn.execute("DELETE FROM team_loan_stats WHERE guild_id = $1", guild_id)
+            await conn.execute("DELETE FROM player_stats WHERE guild_id = $1", guild_id)
+            await conn.execute("DELETE FROM free_agents WHERE guild_id = $1", guild_id)
+            await conn.execute("DELETE FROM teams WHERE guild_id = $1", guild_id)
+            await conn.execute("DELETE FROM global_config WHERE guild_id = $1", guild_id)
 
 
 async def set_window_open(guild_id: int, status: int) -> None:
@@ -200,7 +296,7 @@ async def set_window_open(guild_id: int, status: int) -> None:
 async def get_team_data(role_id: int):
     row = await _require_pool().fetchrow(
         """
-        SELECT team_role_id, logo, roster_limit, transaction_image
+        SELECT team_role_id, logo, transaction_image, transaction_image_data
         FROM teams
         WHERE team_role_id = $1
         """,
@@ -212,9 +308,9 @@ async def get_team_data(role_id: int):
 async def get_all_teams(guild_id: int):
     rows = await _require_pool().fetch(
         """
-        SELECT team_role_id, logo, roster_limit, transaction_image
+        SELECT team_role_id, logo, transaction_image, transaction_image_data
         FROM teams
-        WHERE guild_id = $1 OR guild_id = 0
+        WHERE guild_id = $1
         """,
         guild_id,
     )
@@ -225,24 +321,27 @@ async def upsert_team(
     team_role_id: int,
     guild_id: int,
     logo: str,
-    roster_limit: int,
     transaction_image: str | None,
+    transaction_image_data: bytes | None = None,
 ) -> None:
     await _require_pool().execute(
         """
-        INSERT INTO teams (team_role_id, guild_id, logo, roster_limit, transaction_image)
+        INSERT INTO teams (
+            team_role_id, guild_id, logo,
+            transaction_image, transaction_image_data
+        )
         VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (team_role_id) DO UPDATE SET
             guild_id = EXCLUDED.guild_id,
             logo = EXCLUDED.logo,
-            roster_limit = EXCLUDED.roster_limit,
-            transaction_image = EXCLUDED.transaction_image
+            transaction_image = EXCLUDED.transaction_image,
+            transaction_image_data = EXCLUDED.transaction_image_data
         """,
         team_role_id,
         guild_id,
         logo,
-        roster_limit,
         transaction_image,
+        transaction_image_data,
     )
 
 
@@ -253,10 +352,19 @@ async def delete_team(team_role_id: int) -> None:
     )
 
 
-async def set_team_transaction_image(team_role_id: int, image_url: str | None) -> None:
+async def set_team_transaction_image(
+    team_role_id: int,
+    image_url: str | None,
+    image_data: bytes | None = None,
+) -> None:
     await _require_pool().execute(
-        "UPDATE teams SET transaction_image = $1 WHERE team_role_id = $2",
+        """
+        UPDATE teams
+        SET transaction_image = $1, transaction_image_data = $2
+        WHERE team_role_id = $3
+        """,
         image_url,
+        image_data,
         team_role_id,
     )
 
@@ -311,13 +419,14 @@ async def get_free_agents(guild_id: int):
     return [tuple(r) for r in rows]
 
 
-# --- PLAYER STATS ---
+# --- PLAYER STATS (DEMANDS & PLAYER LOANS) ---
 
 async def get_player_stats(guild_id: int, user_id: int):
+    """Returns (user_id, demands, loans_used)."""
     p = _require_pool()
     row = await p.fetchrow(
         """
-        SELECT user_id, transfers, demands
+        SELECT user_id, COALESCE(demands, 0), COALESCE(loans_used, 0)
         FROM player_stats
         WHERE guild_id = $1 AND user_id = $2
         """,
@@ -327,8 +436,8 @@ async def get_player_stats(guild_id: int, user_id: int):
     if not row:
         await p.execute(
             """
-            INSERT INTO player_stats (guild_id, user_id, transfers, demands)
-            VALUES ($1, $2, 0, 0)
+            INSERT INTO player_stats (guild_id, user_id, transfers, demands, loans_used)
+            VALUES ($1, $2, 0, 0, 0)
             ON CONFLICT (guild_id, user_id) DO NOTHING
             """,
             guild_id,
@@ -338,43 +447,264 @@ async def get_player_stats(guild_id: int, user_id: int):
     return tuple(row)
 
 
-async def update_stat(guild_id: int, user_id: int, stat_type: str, amount: int = 1) -> None:
+async def increment_demand(guild_id: int, user_id: int, amount: int = 1) -> int:
+    """Increments player's demand count and returns the new total."""
     await get_player_stats(guild_id, user_id)
-    if stat_type == "transfer":
-        await _require_pool().execute(
-            """
-            UPDATE player_stats
-            SET transfers = transfers + $1
-            WHERE guild_id = $2 AND user_id = $3
-            """,
-            amount,
-            guild_id,
-            user_id,
-        )
-    elif stat_type == "demand":
-        await _require_pool().execute(
-            """
-            UPDATE player_stats
-            SET demands = demands + $1
-            WHERE guild_id = $2 AND user_id = $3
-            """,
-            amount,
-            guild_id,
-            user_id,
-        )
-
-
-async def get_top_transfers(guild_id: int, limit: int = 15):
-    rows = await _require_pool().fetch(
+    row = await _require_pool().fetchrow(
         """
-        SELECT user_id, transfers
-        FROM player_stats
-        WHERE guild_id = $1
-        ORDER BY transfers DESC
-        LIMIT $2
+        UPDATE player_stats
+        SET demands = COALESCE(demands, 0) + $1
+        WHERE guild_id = $2 AND user_id = $3
+        RETURNING demands
+        """,
+        amount,
+        guild_id,
+        user_id,
+    )
+    return row["demands"]
+
+
+async def increment_player_loans(guild_id: int, user_id: int, amount: int = 1) -> int:
+    """Increments player's cumulative loan count and returns the new total."""
+    await get_player_stats(guild_id, user_id)
+    row = await _require_pool().fetchrow(
+        """
+        UPDATE player_stats
+        SET loans_used = COALESCE(loans_used, 0) + $1
+        WHERE guild_id = $2 AND user_id = $3
+        RETURNING loans_used
+        """,
+        amount,
+        guild_id,
+        user_id,
+    )
+    return row["loans_used"]
+
+
+# --- TEAM LOAN STATS ---
+
+async def get_team_loans_used(guild_id: int, team_role_id: int) -> int:
+    row = await _require_pool().fetchrow(
+        """
+        SELECT COALESCE(loans_used, 0) AS loans_used
+        FROM team_loan_stats
+        WHERE guild_id = $1 AND team_role_id = $2
         """,
         guild_id,
-        limit,
+        team_role_id,
+    )
+    return row["loans_used"] if row else 0
+
+
+async def increment_team_loans(guild_id: int, team_role_id: int, amount: int = 1) -> int:
+    row = await _require_pool().fetchrow(
+        """
+        INSERT INTO team_loan_stats (guild_id, team_role_id, loans_used)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (guild_id, team_role_id) DO UPDATE SET
+            loans_used = team_loan_stats.loans_used + EXCLUDED.loans_used
+        RETURNING loans_used
+        """,
+        guild_id,
+        team_role_id,
+        amount,
+    )
+    return row["loans_used"]
+
+
+# --- PENDING TRANSFERS ---
+
+async def cleanup_expired_transfers() -> None:
+    await _require_pool().execute(
+        "DELETE FROM pending_transfers WHERE created_at < NOW() - INTERVAL '24 hours'"
+    )
+
+
+async def create_pending_transfer(
+    guild_id: int,
+    player_id: int,
+    from_team_id: int,
+    to_team_id: int,
+    to_manager_id: int,
+    logo: str,
+) -> int:
+    await cleanup_expired_transfers()
+    row = await _require_pool().fetchrow(
+        """
+        INSERT INTO pending_transfers (
+            guild_id, player_id, from_team_id, to_team_id, to_manager_id, logo
+        )
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id
+        """,
+        guild_id,
+        player_id,
+        from_team_id,
+        to_team_id,
+        to_manager_id,
+        logo,
+    )
+    return row["id"]
+
+
+async def get_pending_transfer(transfer_id: int):
+    row = await _require_pool().fetchrow(
+        """
+        SELECT id, guild_id, player_id, from_team_id, to_team_id, to_manager_id, logo, created_at
+        FROM pending_transfers
+        WHERE id = $1
+        """,
+        transfer_id,
+    )
+    return tuple(row) if row else None
+
+
+async def claim_pending_transfer(transfer_id: int):
+    row = await _require_pool().fetchrow(
+        """
+        DELETE FROM pending_transfers
+        WHERE id = $1
+        RETURNING id, guild_id, player_id, from_team_id, to_team_id, to_manager_id, logo, created_at
+        """,
+        transfer_id,
+    )
+    return tuple(row) if row else None
+
+
+async def delete_pending_transfer(transfer_id: int) -> None:
+    await _require_pool().execute(
+        "DELETE FROM pending_transfers WHERE id = $1",
+        transfer_id,
+    )
+
+
+# --- PENDING LOANS ---
+
+async def cleanup_expired_pending_loans() -> None:
+    await _require_pool().execute(
+        "DELETE FROM pending_loans WHERE created_at < NOW() - INTERVAL '24 hours'"
+    )
+
+
+async def create_pending_loan(
+    guild_id: int,
+    player_id: int,
+    to_team_id: int,
+    to_manager_id: int,
+    logo: str,
+) -> int:
+    await cleanup_expired_pending_loans()
+    row = await _require_pool().fetchrow(
+        """
+        INSERT INTO pending_loans (
+            guild_id, player_id, to_team_id, to_manager_id, logo
+        )
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id
+        """,
+        guild_id,
+        player_id,
+        to_team_id,
+        to_manager_id,
+        logo,
+    )
+    return row["id"]
+
+
+async def get_pending_loan(loan_id: int):
+    row = await _require_pool().fetchrow(
+        """
+        SELECT id, guild_id, player_id, to_team_id, to_manager_id, logo, created_at
+        FROM pending_loans
+        WHERE id = $1
+        """,
+        loan_id,
+    )
+    return tuple(row) if row else None
+
+
+async def claim_pending_loan(loan_id: int):
+    row = await _require_pool().fetchrow(
+        """
+        DELETE FROM pending_loans
+        WHERE id = $1
+        RETURNING id, guild_id, player_id, to_team_id, to_manager_id, logo, created_at
+        """,
+        loan_id,
+    )
+    return tuple(row) if row else None
+
+
+async def delete_pending_loan(loan_id: int) -> None:
+    await _require_pool().execute(
+        "DELETE FROM pending_loans WHERE id = $1",
+        loan_id,
+    )
+
+
+# --- ACTIVE LOANS (6-HOUR TIMER) ---
+
+async def create_active_loan(
+    guild_id: int,
+    user_id: int,
+    team_role_id: int,
+    duration_hours: int = 6,
+):
+    row = await _require_pool().fetchrow(
+        """
+        INSERT INTO active_loans (guild_id, user_id, team_role_id, expires_at)
+        VALUES ($1, $2, $3, NOW() + ($4 || ' hours')::INTERVAL)
+        ON CONFLICT (guild_id, user_id, team_role_id) DO UPDATE SET
+            expires_at = EXCLUDED.expires_at
+        RETURNING id, expires_at
+        """,
+        guild_id,
+        user_id,
+        team_role_id,
+        str(duration_hours),
+    )
+    return tuple(row)
+
+
+async def get_active_loan_role_ids_for_user(guild_id: int, user_id: int) -> set[int]:
+    rows = await _require_pool().fetch(
+        """
+        SELECT team_role_id
+        FROM active_loans
+        WHERE guild_id = $1 AND user_id = $2 AND expires_at > NOW()
+        """,
+        guild_id,
+        user_id,
+    )
+    return {r["team_role_id"] for r in rows}
+
+
+async def get_active_loan_user_ids_for_team(guild_id: int, team_role_id: int) -> set[int]:
+    rows = await _require_pool().fetch(
+        """
+        SELECT user_id
+        FROM active_loans
+        WHERE guild_id = $1 AND team_role_id = $2 AND expires_at > NOW()
+        """,
+        guild_id,
+        team_role_id,
+    )
+    return {r["user_id"] for r in rows}
+
+
+async def get_expired_loans():
+    rows = await _require_pool().fetch(
+        """
+        SELECT id, guild_id, user_id, team_role_id
+        FROM active_loans
+        WHERE expires_at <= NOW()
+        """
     )
     return [tuple(r) for r in rows]
-  
+
+
+async def delete_active_loan(active_loan_id: int) -> None:
+    await _require_pool().execute(
+        "DELETE FROM active_loans WHERE id = $1",
+        active_loan_id,
+    )
